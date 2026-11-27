@@ -1,0 +1,28 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "GAC wallbox",
+        "description": "The charger's Wi-Fi module answers on TCP 8899 and only serves one client at a time - stop any other tool before adding it here.",
+        "data": {
+          "host": "Charger IP address",
+          "port": "Port",
+          "station_id": "Station id (chargerid used for start/stop)"
+        }
+      },
+      "init": {
+        "title": "GAC wallbox options",
+        "data": {
+          "max_amps": "Current limit ceiling (A)",
+          "scan_interval": "Poll interval (seconds)",
+          "connector": "Connector",
+          "charger_id": "Charger id (module login)",
+          "key": "Module key"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "Could not reach the charger. Check the IP, that the module is in station mode (not AP mode), and that no other program holds the single TCP client slot."
+    }
+  }
+}
