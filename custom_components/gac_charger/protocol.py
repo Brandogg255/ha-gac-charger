@@ -16,6 +16,51 @@ Protocol facts (proven against the live unit and the decompiled firmware):
     revision dword in block 1 advancing by 2
   * a JSON session must be bound (boot command 2) before the charger reports
     current/energy, and before RemoteStart/RemoteStop are acted on
+
+Status-frame decode (see confirmed_findings/status-frame-decode.md; every byte
+below is traced to the builder function in the firmware disassembly):
+  * 5A 01 20 01 (FUN_0800fe04): B[4..7] = RAM 0x20004080, a session-record slot
+      whose producer and consumer are both unresolved (address-checked: the
+      MeterValues JSON does NOT read it - voltage/current/energy/power/time
+      read P+0x2C/P+0x34/P+0x74/P+0x54/P+0xB0, see FUN_08006754).  It grows
+      (idle ~229.0 -> charging 452.0+ in x0.1 units), so it is NOT a rating -
+      kept raw, candidate only.
+    B[8..11] = 0x2000405C x10 = measured AC input voltage (firmware multiplies
+      it by current x100 and divides by 1000 to get watts - scaling PROVEN;
+      same field the JSON "voltage" key reads, /10).
+    B[12..15] = 0x20004064 x100 = current in A (firmware divides it by 100 for
+      its JSON "current", and 15.41 A vs a 16.0 A cap live confirms it).
+    B[16..23] = big-endian 64-bit milliseconds uptime counter (0x20000204 hi,
+      0x20000200 lo).
+    There is NO session-state byte anywhere in this record.
+  * 5A 01 20 02 (FUN_0800ffac): announcement asking the HOST to poll a command;
+      B[4..6] = 5A 5A 5A, B[7] = 0x50 + n.  n=3 (byte 0x53) means "please send
+      0x53", and the device's 0x53 handler performs an MCU system reset
+      (SYSRESETREQ via AIRCR).  We never answer announcements; 0x53 in
+      particular must never be sent.
+  * 5A 01 20 03 (FUN_0800f1a0): five big-endian dwords.  First four come from
+      a pointer block Q = *(0x20008284); [Q+0] holds a second voltage-like
+      reading (stable 207.2-207.4 in idle AND charging).  B[12..15] is not a
+      dword: the builder copies a single byte at 0x20000002, so the top three
+      bytes are always zero (observed 116 idle -> 60 charging, consistent with
+      control-pilot voltage x10 - candidate only).
+  * 5A 01 20 04 (FUN_0800f678): B[4..12] = nine bytes copied verbatim from
+      0x200083C0..0x200083C8.  FUN_08007be0 builds them as debounced states of
+      nine hardware inputs (0=low, 1=high, 2=mixed).  Byte 7 is also read by
+      the session task as an auto-start interlock condition.  Observed during
+      charging: states[0] and states[1] drop 1 -> 0.
+  * 5A 04 20 00 (FUN_0800f2c8, asked with command 0x54): the only record that
+      carries session state and power.  B[4..7] voltage x10 (same field as
+      block 1 B[8..11]), B[8..11] current x100 (same as block 1 B[12..15]),
+      B[12..15] power in W computed by the firmware itself, B[16..19] =
+      0x200040A4 session energy counter (the JSON "energy" key is this value
+      x100; wire unit unpinned), B[20..23] = 0x200040E0 session time-like
+      counter (the JSON "time" key reads it), B[24] plug/CC present byte
+      (0x2000403A), B[25] report status byte (0x20004050+gun) = the device's
+      own session state code: 0 idle and 2 charging OBSERVED on the live unit
+      2026-11-27, 1 preparing and 4 fault PROVEN in the firmware; every other
+      value stays unknown (citations in REPORT_CODE_TEXT),
+      B[28..29] u16 at 0x20000144.
 """
 from __future__ import annotations
 
@@ -31,6 +76,36 @@ GAP_S = 0.03
 CFG_MAGIC = bytes.fromhex("5a5a5a0f")
 LIMIT_WIRE_OFF = 16          # block 7 wire B[16..17], big-endian 0.1 A units
 
+# Report-status byte (0x54 telemetry B[25], RAM 0x20004050+gun) - the device's
+# own session state.  Certainty is labelled per code, honestly:
+#   0 = idle      OBSERVED on the live unit 2026-11-27 with nothing plugged in
+#                 (plug_present false, amps_x100 3 = 0.03 A, 7 W, report_code 0,
+#                 no session).  The session task also writes 0: `bl #0x800a7b4`
+#                 at 0x08007216, 0x08007230 and 0x0800725C, each preceded two
+#                 bytes earlier by `movs r0,#0` (firmware_disassembly.txt:12233,
+#                 12243, 12259).
+#   1 = preparing PROVEN in firmware: the session task calls FUN_0800a7b4(1, gun)
+#                 when it opens a session (rs_mk.txt:16-18; movs r0,#1 /
+#                 bl #0x800a7b4 at 0x08007272/0x08007274).
+#   2 = charging  OBSERVED on the live unit 2026-11-27 while actively charging
+#                 (volts_x10 2471, amps_x100 1549, firmware power 3826 W,
+#                 plug_present true, report_code 2).  Supported by firmware call
+#                 sites that write 2: 0x08007332, 0x080073CC, 0x080074D2,
+#                 0x0800762E (firmware_disassembly.txt:12357, 12417, 12522, 12671).
+#   4 = fault     PROVEN: FUN_0800a7b4 stores 4 whenever the force byte
+#                 0x2000404F (P+0x1F) != 0 (firmware_decompiled.c:9802-9812).
+# Code 3 IS written by the firmware (movs r0,#3 before bl #0x800a7b4 at
+# 0x080074AC and 0x080077A0, disassembly 12508/12819) but nothing here identifies
+# what it means, so it gets NO slug - inventing one is exactly what this file
+# refuses to do.  Same for every other value: unknown (device code N).
+REPORT_CODE_SLUG = {0: "idle", 1: "preparing", 2: "charging", 4: "fault"}
+REPORT_CODE_TEXT = {
+    0: "idle (device code 0)",           # OBSERVED idle; firmware writes 0 too
+    1: "preparing (device code 1)",      # FUN_0800a7b4(1, gun) at session open
+    2: "charging (device code 2)",       # OBSERVED charging; firmware writes 2
+    4: "fault/forced (device code 4)",   # FUN_0800a7b4 forces 4 when P+0x1F != 0
+}
+
 
 def crc16(data: bytes) -> int:
     crc = 0xFFFF
@@ -44,6 +119,10 @@ def crc16(data: bytes) -> int:
 def add_crc(body: bytes) -> bytes:
     c = crc16(body)
     return body + bytes([c & 0xFF, c >> 8])
+
+
+# 0x54 telemetry request; CRC computed here, not hand-typed.
+FR_TELEM = add_crc(bytes.fromhex("5a00005a5a5a54")).hex()
 
 
 def frame_ok(rec: bytes) -> bool:
@@ -207,12 +286,40 @@ class GacChargerClient:
             elif head == bytes.fromhex("5a0120"):
                 p = rec[4:30]
                 if sub == 1:
-                    t["rated_v"] = be(p, 0, 4) / 10.0
-                    t["volts"] = be(p, 4, 4) / 10.0
-                    t["state_code"] = p[8] if len(p) > 8 else None
-                    t["uptime_s"] = be(p, 12, 4) if len(p) > 15 else None
+                    # Block 01, FUN_0800fe04 (see module docstring for sources).
+                    t["recorded_v_raw"] = be(p, 0, 4)      # 0x20004080 session-record slot
+                    t["rated_v"] = t["recorded_v_raw"] / 10.0   # CANDIDATE label kept
+                    t["volts"] = be(p, 4, 4) / 10.0        # 0x2000405C, scaling proven
+                    t["amps"] = be(p, 8, 4) / 100.0        # 0x20004064, scale proven
+                    t["uptime_s"] = be(p, 12, 8) / 1000.0 if len(p) >= 20 else None
+                    t["state_code"] = None                 # NOT in this record; never invent
+                elif sub == 2:
+                    # Announcement: the device asks the HOST to send command 0x50+B[7].
+                    # We log it and deliberately never answer (0x53 = MCU reset).
+                    t["announcement_cmd"] = rec[7]
                 elif sub == 3:
-                    t["measurements_x10"] = [be(p, j, 4) / 10.0 for j in range(0, 20, 4)]
+                    # Block 03, FUN_0800f1a0.  B[12..15] is one RAM byte (0x20000002),
+                    # upper three bytes structurally zero; others are raw Q values.
+                    t["status3_raw"] = [be(p, j, 4) for j in range(0, 20, 4)]
+                    t["v2_raw"] = t["status3_raw"][0]      # second voltage-like sensor
+                    t["cp_state_raw"] = rec[15]            # LSB of that dword = the RAM byte
+                elif sub == 4:
+                    # Block 04, FUN_0800f678: nine debounced hardware input states
+                    # (0 low, 1 high, 2 mixed) copied verbatim from 0x200083C0..C8.
+                    t["input_states"] = list(rec[4:13])
+                    t["auto_charge_interlock"] = rec[4 + 7]
+            elif head == bytes.fromhex("5a0420") and sub == 0 and ok:
+                # Telemetry, FUN_0800f2c8 - the only status-ish record.
+                v, a = be(rec, 4, 4), be(rec, 8, 4)
+                t["volts"] = v / 10.0
+                t["amps"] = a / 100.0
+                t["watts"] = be(rec, 12, 4)        # firmware-computed W
+                t["energy_session_raw"] = be(rec, 16, 4)   # 0x200040A4; JSON "energy" = this x100
+                t["session_time_raw"] = be(rec, 20, 4)     # 0x200040E0; JSON "time" reads this
+                t["plug_present"] = bool(rec[24])
+                t["report_code"] = rec[25]
+                t["report_text"] = REPORT_CODE_TEXT.get(rec[25], "unknown (device code %d)" % rec[25])
+                t["flags_raw"] = [rec[26], rec[27], be(rec, 28, 2)]
 
     # ------------------------------------------------------------ operations
     def read_config(self, tries=3):
@@ -232,6 +339,10 @@ class GacChargerClient:
             if time.time() - self._last_bind > 220:
                 self.bind()
             self._feed(self._ask(FR_STATUS, 1.5))
+            # 0x54 telemetry is the only binary record carrying session state
+            # (report status byte), plug-present, device-computed power and the
+            # session energy counters.  It is one record - cheap, ask every poll.
+            self._feed(self._ask(FR_TELEM, 1.5))
             # The current limit and config revision only come from the 0x52 config
             # reply, so read it once up front and then periodically (never more
             # often than needed - it is a bulk read, not a cheap one).
@@ -242,11 +353,27 @@ class GacChargerClient:
                 except ChargerError:
                     pass
             t = dict(self.telem)
-            code = t.get("state_code")
-            t["state"] = {0: "idle", 1: "preparing", 2: "charging", 3: "finishing",
-                          4: "suspended", 5: "fault", 6: "unavailable"}.get(code, "unknown")
+            # Session state comes from the device's own report-status byte
+            # (0x54 B[25]) or the JSON StatusNotification vocabulary - never
+            # from a byte we make up.  "state" stays a lowercase slug so the
+            # switch / fault binary sensors keep matching const.CHARGING_STATES
+            # / FAULT_STATES; the labelled explanation goes into state_detail.
+            # Slugs come from REPORT_CODE_SLUG: code 2 -> "charging" (OBSERVED
+            # charging on 2026-11-27), which is why CHARGING_STATES must contain
+            # "charging" for the switch to read on from the binary path alone.
+            code = t.get("report_code")
+            if t.get("reported_status"):
+                t["state"] = str(t["reported_status"]).strip().lower()
+                t["state_detail"] = "from JSON StatusNotification"
+            elif code is None:
+                t["state"] = "unknown"
+                t["state_detail"] = "no telemetry record yet - status frames carry no state byte"
+            else:
+                t["state"] = REPORT_CODE_SLUG.get(code, "unknown")
+                t["state_detail"] = REPORT_CODE_TEXT.get(
+                    code, "unknown (device code %d)" % code)
             t["fault_code"] = t.get("fault_code", "NoError")
-            if t.get("volts") is not None and t.get("amps") is not None:
+            if t.get("watts") is None and t.get("volts") is not None and t.get("amps") is not None:
                 t["watts"] = round(t["volts"] * t["amps"], 1)
             t["connected"] = True
             t["last_seen"] = self._last_seen

@@ -30,6 +30,11 @@ class GacLinkSensor(GacEntity, BinarySensorEntity):
 
 
 class GacFaultSensor(GacEntity, BinarySensorEntity):
+    # FAULT_STATES matches the slug for device report code 4, which the firmware
+    # proves (FUN_0800a7b4 stores 4 when the force byte 0x2000404F is set).  The
+    # complementary "charging" side lives in switch.py: device code 2 -> slug
+    # "charging", observed on the live unit 2026-11-27 while charging, so the
+    # charging switch reads ON from the 0x54 telemetry path alone.
     def __init__(self, coordinator) -> None:
         super().__init__(coordinator, "fault", "Fault", "mdi:alert-octagon")
         self._attr_device_class = "problem"

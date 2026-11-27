@@ -24,6 +24,11 @@ DEFAULT_KEY = "123456"
 FIRMWARE_MIN_AMPS = 6.0
 FIRMWARE_MAX_AMPS = 80.0
 
+# Legacy OCPP-ish connector vocabulary, kept only because it documents where the
+# early naming came from.  It is NOT the device's own report-status byte and no
+# entity uses it: the device codes differ (its fault code is 4, not 5, and it
+# has never been seen reporting "finishing").  The real map lives in
+# protocol.REPORT_CODE_SLUG / REPORT_CODE_TEXT.
 OCC_STATES = {
     0: "idle",
     1: "preparing",
@@ -33,6 +38,11 @@ OCC_STATES = {
     5: "fault",
     6: "unavailable",
 }
+# State slugs are produced by protocol.poll() from the 0x54 report byte
+# (0 idle, 1 preparing, 2 charging, 4 fault - others "unknown") or, when present,
+# from the module's JSON StatusNotification text.  "charging" must stay here: the
+# live unit reports device code 2 while charging (observed 2026-11-27), so the
+# charging switch reads ON from the binary telemetry path alone.
 CHARGING_STATES = ("charging", "finishing")
 FAULT_STATES = ("fault",)
 

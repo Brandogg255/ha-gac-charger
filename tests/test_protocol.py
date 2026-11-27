@@ -15,6 +15,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "custom_components", "gac_charger"))
 
 import protocol  # noqa: E402
+import const  # noqa: E402  (pure constants, no Home Assistant imports - same dir)
 
 FIX = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures",
                    "accepted_config_frames.txt")
@@ -77,15 +78,31 @@ def main():
     check("rebuilt frames validate their own CRC",
           all(protocol.frame_ok(f) for f in other))
 
-    # 5. parsing: round-trip a status block 1 record through the decoder
+    # 5. parsing: round-trip a synthetic status block 1 record through the
+    #    decoder.  NOTE: the old version of this test asserted a "state code"
+    #    at block 1 p[8] and a "rated" voltage at p[0].  The disassembly (see
+    #    confirmed_findings/status-frame-decode.md) proves block 1 has NO state
+    #    byte at all - p[8] is the top byte of the current dword - and that the
+    #    p[0] slot is a session-record value, not a rating.  Asserting those
+    #    old labels would now assert facts the firmware does not have, so they
+    #    are replaced by the corrected decode (numbers below are fed in by us,
+    #    so every expectation is exactly known).
     body = bytes([0x5A, 0x01, 0x20, 0x01]) + (2300).to_bytes(4, "big") + \
-        (2443).to_bytes(4, "big") + bytes([0x02]) + b"\x00\x00\x00\x64" + b"\x00" * 13
+        (2443).to_bytes(4, "big") + (250).to_bytes(4, "big") + \
+        (100000).to_bytes(8, "big") + b"\x00" * 6
     rec = protocol.add_crc(body)
     client = protocol.GacChargerClient("0.0.0.0")
     client._binary(rec)
-    check("status block 1: rated 230.0 V parsed", client.telem.get("rated_v") == 230.0)
+    check("status block 1: slot raw 2300 parsed (candidate field, raw)",
+          client.telem.get("recorded_v_raw") == 2300)
+    check("status block 1: candidate rated_v = raw/10 = 230.0",
+          client.telem.get("rated_v") == 230.0)
     check("status block 1: measured 244.3 V parsed", client.telem.get("volts") == 244.3)
-    check("status block 1: state code 2 parsed", client.telem.get("state_code") == 2)
+    check("status block 1: current 2.50 A parsed (x100)", client.telem.get("amps") == 2.5)
+    check("status block 1: uptime 100.0 s from full BE64 ms tick",
+          client.telem.get("uptime_s") == 100.0)
+    check("status block 1: no state invented (no report byte exists in it)",
+          client.telem.get("report_code") is None)
 
     # 6. parsing the real config frames sets limit and revision
     client2 = protocol.GacChargerClient("0.0.0.0")
@@ -125,8 +142,151 @@ def main():
     check("poll 2 does not re-read config (cadence respected)",
           fc.requested.count(protocol.FR_CONFIG) == 1)
     snap3 = fc.poll()
-    check("state is decoded as text", snap3.get("state") in (
-        "idle", "preparing", "charging", "finishing", "suspended", "fault", "unavailable", "unknown"))
+    check("state honest without telemetry: 'unknown' (never a fake 'idle'/'charging')",
+          snap3.get("state") == "unknown")
+    check("state_detail explains where state comes from",
+          "telemetry" in (snap3.get("state_detail") or ""))
+
+    # 9. the real charging-burst fixture (four captured frames, block 02 x4).
+    #    Only CERTAIN decodes are asserted here - see the findings doc for what
+    #    is not yet certain (block 03 units, report code 3, any code we have not
+    #    seen).  This burst is 0x50 status frames only, so it carries no report
+    #    byte; the report-code checks are in section 10b below.
+    CHFIX = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures",
+                         "charging_status_frames.txt")
+    burst = [bytes.fromhex(l.strip()) for l in open(CHFIX, encoding="utf-8")
+             if l.strip() and not l.startswith("#")]
+    check("charging fixture has 7 records (01, 03, 04, 02 x4)", len(burst) == 7)
+    check("every captured frame passes CRC-16/MODBUS (validator FUN_08011b54 scheme)",
+          all(protocol.frame_ok(f) for f in burst))
+    client3 = protocol.GacChargerClient("0.0.0.0")
+    for f in burst:
+        client3._binary(f)
+    t3 = client3.telem
+    check("block 1 captured: line voltage 245.0 V (0x2000405C x10)",
+          t3.get("volts") == 245.0)
+    check("block 1 captured: current 15.41 A (0x20004064 x100, below the 16.0 A cap)",
+          t3.get("amps") == 15.41)
+    check("block 1 captured: session-record slot raw 4520 (grows in session, NOT a rating)",
+          t3.get("recorded_v_raw") == 4520)
+    check("block 1 captured: uptime 14113.275 s (BE64 ms tick 0xd759fb)",
+          t3.get("uptime_s") == 14113.275)
+    check("block 3 captured: five raw dwords [2073, 1462, 60, 126, 592] (units unpinned)",
+          t3.get("status3_raw") == [2073, 1462, 60, 126, 592])
+    check("block 3 captured: CP-candidate byte = 60 while charging (116 idle)",
+          t3.get("cp_state_raw") == 60)
+    check("block 4 captured: nine input states verbatim [0,0,0,0,1,0,0,1,1]",
+          t3.get("input_states") == [0, 0, 0, 0, 1, 0, 0, 1, 1])
+    check("block 4 captured: auto-charge interlock state = 1",
+          t3.get("auto_charge_interlock") == 1)
+    check("block 2 captured: announcement requests poll of 0x53",
+          t3.get("announcement_cmd") == 0x53)
+    check("no report code after 0x50 status frames alone (state stays unresolved)",
+          t3.get("report_code") is None)
+
+    # 10. telemetry (0x54) decoder round-trip on a frame WE build (parse test,
+    #     not a device-fact test): scaling per FUN_0800f2c8.
+    tbody = bytes([0x5A, 0x04, 0x20, 0x00]) + (2450).to_bytes(4, "big") + \
+        (1541).to_bytes(4, "big") + (3775).to_bytes(4, "big") + \
+        (7).to_bytes(4, "big") + (592).to_bytes(4, "big") + \
+        bytes([0x01, 0x01, 0x00, 0x00]) + (9).to_bytes(2, "big")
+    client4 = protocol.GacChargerClient("0.0.0.0")
+    client4._binary(protocol.add_crc(tbody))
+    t4 = client4.telem
+    check("telemetry: 245.0 V / 15.41 A / 3775 W firmware-computed",
+          (t4.get("volts"), t4.get("amps"), t4.get("watts")) == (245.0, 15.41, 3775))
+    check("telemetry: session energy raw 7 + session time raw 592 kept raw (units unpinned)",
+          (t4.get("energy_session_raw"), t4.get("session_time_raw")) == (7, 592))
+    check("telemetry: plug present + report code 1 -> 'preparing'",
+          t4.get("plug_present") is True and t4.get("report_text") == "preparing (device code 1)")
+    class TelFeed(protocol.GacChargerClient):
+        def __init__(self, frame):
+            super().__init__("0.0.0.0")
+            self._sock = object()
+            self.bind = lambda: None
+            self._frame = frame
+
+        def _ask(self, payload, wait, label=""):
+            return [self._frame] if payload == protocol.FR_TELEM else []
+
+    client5 = TelFeed(protocol.add_crc(tbody))
+    client5._json(b'[2, "u1", "StatusNotification", {"status":"Charging"}]')
+    snap4 = client5.poll()
+    check("JSON StatusNotification path drives state (wins over the numeric byte)",
+          snap4.get("state") == "charging")
+    snap5 = TelFeed(protocol.add_crc(tbody)).poll()
+    check("telemetry report code 1 -> slug 'preparing' (switch/fault matching intact)",
+          snap5.get("state") == "preparing")
+    check("state_detail keeps the firmware wording",
+          snap5.get("state_detail") == "preparing (device code 1)")
+    tbody_bad = tbody[:25] + bytes([14]) + tbody[26:]
+    snap6 = TelFeed(protocol.add_crc(bytes(tbody_bad))).poll()
+    check("unproven report code 14 stays 'unknown', never a made-up word",
+          snap6.get("state") == "unknown" and "14" in (snap6.get("state_detail") or ""))
+    check("code 14 has no entry in the report-code maps at all",
+          14 not in protocol.REPORT_CODE_SLUG and 14 not in protocol.REPORT_CODE_TEXT)
+
+    # 10b. the report-code map as OBSERVED on the live unit 2026-11-27 (see
+    #      confirmed_findings/status-frame-decode.md):
+    #        code 2 while actively charging: volts_x10 2471, amps_x100 1549,
+    #          firmware power 3826 W, plug_present true, report_code 2
+    #        code 0 with NOTHING plugged in: amps_x100 3, power 7 W,
+    #          plug_present false, report_code 0, no session
+    #      Codes 1 (preparing) and 4 (fault) are proven in the firmware itself.
+    #      Every other code must stay unknown - no invented slugs, no invented words.
+    check("named report codes are exactly 0, 1, 2, 4 in both maps",
+          sorted(protocol.REPORT_CODE_SLUG) == [0, 1, 2, 4]
+          and sorted(protocol.REPORT_CODE_TEXT) == [0, 1, 2, 4])
+    check("code 2 slug is a charging state, so the HA switch reads ON from 0x54 alone",
+          protocol.REPORT_CODE_SLUG[2] in const.CHARGING_STATES)
+    check("code 4 slug is a fault state for the fault binary sensor",
+          protocol.REPORT_CODE_SLUG[4] in const.FAULT_STATES)
+    check("code 3 is deliberately unnamed: firmware writes it, we never observed or explained it",
+          3 not in protocol.REPORT_CODE_SLUG and 3 not in protocol.REPORT_CODE_TEXT)
+    for code, want_slug, want_detail in (
+            (0, "idle", "idle (device code 0)"),          # OBSERVED, nothing plugged in
+            (1, "preparing", "preparing (device code 1)"),  # proven in firmware
+            (2, "charging", "charging (device code 2)"),    # OBSERVED while charging
+            (4, "fault", "fault/forced (device code 4)")):  # proven in firmware
+        tbody_c = tbody[:25] + bytes([code]) + tbody[26:]
+        frame = protocol.add_crc(bytes(tbody_c))
+        raw_client = protocol.GacChargerClient("0.0.0.0")
+        raw_client._binary(frame)
+        check("telemetry B[25]=%d parses report_code %d with labelled text" % (code, code),
+              raw_client.telem.get("report_code") == code
+              and raw_client.telem.get("report_text") == want_detail)
+        snap_c = TelFeed(frame).poll()
+        check("poll(): device code %d -> state slug '%s'" % (code, want_slug),
+              snap_c.get("state") == want_slug and snap_c.get("state_detail") == want_detail)
+
+    # the observed idle record: plug absent, 0.03 A, 7 W, code 0 (the volts slot
+    # here is OUR synthetic value; the capture quoted in the findings doc did not
+    # record it, so nothing about it is asserted)
+    idle_body = (bytes([0x5A, 0x04, 0x20, 0x00]) + (2450).to_bytes(4, "big")
+                 + (3).to_bytes(4, "big") + (7).to_bytes(4, "big")
+                 + (0).to_bytes(4, "big") + (0).to_bytes(4, "big")
+                 + bytes([0x00, 0x00, 0x00, 0x00]) + (0).to_bytes(2, "big"))
+    idle_snap = TelFeed(protocol.add_crc(idle_body)).poll()
+    check("observed idle record: code 0 + plug absent + 0.03 A -> 'idle' (was 'unknown')",
+          idle_snap.get("state") == "idle" and idle_snap.get("plug_present") is False
+          and idle_snap.get("amps") == 0.03 and idle_snap.get("watts") == 7)
+    check("session energy raw 0 stays raw (no invented kWh scale)",
+          idle_snap.get("energy_session_raw") == 0 and "energy_kwh" not in idle_snap)
+
+    # JSON StatusNotification keeps precedence over the numeric byte (unchanged)
+    js_feed = TelFeed(protocol.add_crc(bytes(tbody[:25] + bytes([2]) + tbody[26:])))
+    js_feed._json(b'[2, "u2", "StatusNotification", {"status":"Preparing"}]')
+    js_snap = js_feed.poll()
+    check("JSON status wins over report code 2 (precedence unchanged)",
+          js_snap.get("state") == "preparing"
+          and js_snap.get("state_detail") == "from JSON StatusNotification")
+
+    # 11. never emit command 0x53: the device's 0x53 handler writes
+    #     SYSRESETREQ to AIRCR (0xE000ED0C <- 0x05FA0004) and reboots the MCU.
+    request_cmds = [v for k, v in vars(protocol).items()
+                    if k.startswith("FR_") and isinstance(v, str)]
+    check("no outgoing frame uses command 0x53 (MCU reset)",
+          all(bytes.fromhex(v)[6] != 0x53 for v in request_cmds))
 
     print()
     print("RESULT:", "all checks passed" if not failures else "FAILED %s" % failures)

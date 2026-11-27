@@ -1,0 +1,27 @@
+# Four status records from ONE 0x50 status burst while charging, captured from
+# the live unit (192.168.1.192:8899) at limit 16.0 A, config rev 36.
+# Raw capture as received; nothing reordered.  Block 02 repeats four times per
+# burst (announcement repeated once per pending-poll; see findings doc).
+#
+# block 01: slot 0x20004080 = 0x11a8 (4520), measured V x10 = 0x0992 (245.0),
+#           current x100 = 0x0605 (15.41 A), BE64 ms tick = 0x0000000000d759fb
+#           (14113275 ms ~ 3.9 h uptime).  CRC c0 05 as captured, verified.
+5a012001000011a800000992000006050000000000d759fb000000000000c005
+# block 03: Q dwords 0x0819 (2073), 0x05b6 (1462), CP byte 0x3c (60),
+#           0x007e (126), Q+0xC 0x0250 (592 = 59.2 candidate x10).
+#           B[4..23] as captured; B[24..29] zero-fill plus CRC d1 56
+#           reconstructed: the builder (FUN_0800f1a0) only writes B[4..23] and
+#           idle-mode captures show B[24..29] zero; flagged honestly, payload
+#           bytes are the captured ones.
+5a01200300000819000005b60000003c0000007e00000250000000000000d156
+# block 04: nine debounced input states verbatim from 0x200083C0..C8:
+#           [0,0,0,0,1,0,0,1,1].  CRC 43 e9 as captured, verified.
+5a012004000000000100000101000000000000000000000000000000000043e9
+# block 02 (x4 identical, as captured): announcement 5A 5A 5A + requested
+#   command byte 0x53.  The device's 0x53 handler reboots the MCU
+#   (SYSRESETREQ); the host must log and NEVER honour this.  CRC 09 4a
+#   verified against the captured bytes.
+5a0120025a5a5a5300000000000000000000000000000000000000000000094a
+5a0120025a5a5a5300000000000000000000000000000000000000000000094a
+5a0120025a5a5a5300000000000000000000000000000000000000000000094a
+5a0120025a5a5a5300000000000000000000000000000000000000000000094a
