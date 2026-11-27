@@ -39,10 +39,15 @@ OCC_STATES = {
     6: "unavailable",
 }
 # State slugs are produced by protocol.poll() from the 0x54 report byte
-# (0 idle, 1 preparing, 2 charging, 4 fault - others "unknown") or, when present,
-# from the module's JSON StatusNotification text.  "charging" must stay here: the
-# live unit reports device code 2 while charging (observed 2026-11-27), so the
-# charging switch reads ON from the binary telemetry path alone.
+# (0 idle, 1 preparing, 2 charging, 3 connected, 4 fault - others "unknown") or,
+# when present, from the module's JSON StatusNotification text.  "charging" must
+# stay here: the live unit reports device code 2 while charging (observed
+# 2026-11-27), so the charging switch reads ON from the binary telemetry path
+# alone.  "connected" (device code 3 - cable plugged in, LED flashing yellow,
+# 0.03 A / 7 W, session counters frozen; observed 2026-11-27, and unplug took it
+# 3 -> 0) must stay OUT of both tuples: the charging switch reads OFF for a
+# plugged-in-but-not-charging connector and the fault sensor is not triggered by
+# it.  tests/test_protocol.py asserts both.
 CHARGING_STATES = ("charging", "finishing")
 FAULT_STATES = ("fault",)
 

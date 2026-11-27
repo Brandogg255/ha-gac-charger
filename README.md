@@ -14,7 +14,7 @@ needed.
 
 | Entity | Type | Notes |
 |---|---|---|
-| `sensor.<charger>_charger_status` | sensor | `idle`, `preparing`, `charging`, `finishing`, `suspended`, `fault`, `unavailable` |
+| `sensor.<charger>_charger_status` | sensor | the charger's own session state: `idle` (no cable), `preparing`, `connected` (cable in, LED flashing yellow, not charging), `charging`, `fault`, else `unknown`; the module's JSON status words are used when it sends them. `sensor.<charger>_charger_status_detail` gives the labelled wording, e.g. `charging (device code 2)` |
 | `sensor.<charger>_line_voltage` | sensor | measured supply voltage, V |
 | `sensor.<charger>_rated_voltage` | sensor | unit's rated voltage, V (diagnostic) |
 | `sensor.<charger>_current_to_car` | sensor | amps delivered, A - only reported by the charger during a live session |
@@ -66,7 +66,10 @@ needed.
   and drawing.
 * **Remote start is only accepted while the connector is in `preparing`** -
   cable plugged in, session not yet running. The switch raises an error with the
-  current state instead of silently doing nothing.
+  current state instead of silently doing nothing.  A plug that the unit calls
+  `connected` (its report byte 3: cable in, LED flashing yellow, 0.03 A / 7 W,
+  seen live on 2026-11-27) is **not** startable - a remote start sent in that
+  state was Rejected by the firmware - and the charging switch is OFF for it.
 * **There is no acknowledgement for a config commit.** The integration proves the
   write by reading the value back and checking the charger's internal config
   revision counter (which advances by 2 per accepted set) and raises
@@ -87,6 +90,11 @@ python tests/test_protocol.py
 frames the live charger accepted on 2026-11-26 (`--set 10.0`, 32.0 A -> 10.0 A,
 verified by read-back). The suite rebuilds that exact byte sequence, so any
 regression in the write path fails the build.
+
+The suite also pins the state map itself: codes 0/1/2/3/4 map to
+`idle`/`preparing`/`charging`/`connected`/`fault`, an unseen code (14) still
+renders `unknown (device code 14)`, and `connected` leaves the charging switch
+OFF and the fault sensor OFF. It prints `RESULT: all checks passed` when green.
 
 ## Protocol notes
 

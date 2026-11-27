@@ -35,6 +35,11 @@ class GacFaultSensor(GacEntity, BinarySensorEntity):
     # complementary "charging" side lives in switch.py: device code 2 -> slug
     # "charging", observed on the live unit 2026-11-27 while charging, so the
     # charging switch reads ON from the 0x54 telemetry path alone.
+    # Device code 3 -> slug "connected" (cable plugged in, LED flashing yellow,
+    # 0.03 A / 7 W, session counters frozen; observed 2026-11-27, and the byte
+    # went 3 -> 0 when the cable was pulled) is in NEITHER tuple, so this sensor
+    # stays OFF for a plugged-in-but-not-charging connector and so does the
+    # charging switch.  Asserted in tests/test_protocol.py.
     def __init__(self, coordinator) -> None:
         super().__init__(coordinator, "fault", "Fault", "mdi:alert-octagon")
         self._attr_device_class = "problem"

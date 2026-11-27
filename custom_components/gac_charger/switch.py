@@ -28,6 +28,12 @@ class GacChargingSwitch(GacEntity, SwitchEntity):
         state = (self.coordinator.data or {}).get("state")
         if state in CHARGING_STATES:
             return
+        # The firmware accepts RemoteStart only while the report byte is 1
+        # (preparing) - gate `cmp r0,#1` at 0x08006156.  A RemoteStart sent while
+        # the byte was 3 ("connected": cable in, LED flashing yellow, 0.03 A)
+        # came back Rejected on the live unit 2026-11-27, so "connected" stays
+        # refused here instead of being attempted; is_on is already False for it
+        # because "connected" is not in CHARGING_STATES.
         if state not in ("preparing",):
             raise HomeAssistantError(
                 "the charger only accepts a remote start while the connector is preparing "

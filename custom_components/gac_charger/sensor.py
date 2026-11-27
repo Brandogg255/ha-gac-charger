@@ -22,8 +22,10 @@ SENSORS: tuple[SensorEntityDescription, ...] = (
         # The device's own session state, as a slug (this is the sensor a
         # dashboard/automation should read): the JSON StatusNotification text
         # when present, else the 0x54 telemetry report byte B[25] mapped by
-        # protocol.REPORT_CODE_SLUG -> 0 idle, 1 preparing, 2 charging, 4 fault.
-        # 0 and 2 are OBSERVED on the live unit 2026-11-27, 1 and 4 are proven
+        # protocol.REPORT_CODE_SLUG -> 0 idle, 1 preparing, 2 charging,
+        # 3 connected, 4 fault.  0, 2 and 3 are OBSERVED on the live unit
+        # 2026-11-27 (3 = cable plugged in, LED flashing yellow, not charging),
+        # 1 and 4 are proven
         # in the firmware; any other code yields "unknown" with the raw code in
         # the report_code diagnostic sensor and the wording in state_detail
         # below.  Nothing is ever guessed into a slug.
@@ -110,9 +112,10 @@ SENSORS: tuple[SensorEntityDescription, ...] = (
         key="report_code", name="Report status code", entity_category="diagnostic",
         icon="mdi:information-outline"),
         # raw device code from telemetry B[25] (0x20004050+gun).  Named here: 0
-        # idle and 2 charging OBSERVED on the live unit 2026-11-27, 1 preparing
-        # and 4 fault proven in the firmware; code 3 is written by the firmware
-        # but never seen and unexplained, so it stays raw and unlabelled.
+        # idle, 2 charging and 3 connected OBSERVED on the live unit 2026-11-27
+        # (3 = cable in, LED flashing yellow, 0.03 A / 7 W, unplug took it 3 ->
+        # 0), 1 preparing and 4 fault proven in the firmware.  Codes with no
+        # evidence stay raw and unlabelled here.
     SensorEntityDescription(
         key="cp_state_raw", name="CP pilot byte (raw, candidate 0.1 V)",
         entity_category="diagnostic", icon="mdi:waveform"),

@@ -8,7 +8,9 @@ config-download frames the live unit accepted on 2026-11-26 (charger_cfg.py
 --set 10.0, 32.0 A -> 10.0 A, verified by reading the value back).  Rebuilding
 that exact byte sequence is the regression test for the write path.
 """
+import ast
 import os
+import re
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -149,9 +151,10 @@ def main():
 
     # 9. the real charging-burst fixture (four captured frames, block 02 x4).
     #    Only CERTAIN decodes are asserted here - see the findings doc for what
-    #    is not yet certain (block 03 units, report code 3, any code we have not
-    #    seen).  This burst is 0x50 status frames only, so it carries no report
-    #    byte; the report-code checks are in section 10b below.
+    #    is not yet certain (block 03 units, which of the firmware's two code-3
+    #    write sites means "connected", and any code we have never seen).  This
+    #    burst is 0x50 status frames only, so it carries no report byte; the
+    #    report-code checks are in section 10b below.
     CHFIX = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures",
                          "charging_status_frames.txt")
     burst = [bytes.fromhex(l.strip()) for l in open(CHFIX, encoding="utf-8")
@@ -232,21 +235,49 @@ def main():
     #          firmware power 3826 W, plug_present true, report_code 2
     #        code 0 with NOTHING plugged in: amps_x100 3, power 7 W,
     #          plug_present false, report_code 0, no session
+    #        code 3 while plugged in but NOT charging - the unit's LED was
+    #          FLASHING YELLOW, which the owner's manual calls "plugged in":
+    #          amps_x100 3, power 7 W, plug_present true, report_code 3, session
+    #          counters frozen (energy_raw 30, session_time 2852).  Unplugging
+    #          the cable took the byte 3 -> 0 and plug_present went false.
     #      Codes 1 (preparing) and 4 (fault) are proven in the firmware itself.
     #      Every other code must stay unknown - no invented slugs, no invented words.
-    check("named report codes are exactly 0, 1, 2, 4 in both maps",
-          sorted(protocol.REPORT_CODE_SLUG) == [0, 1, 2, 4]
-          and sorted(protocol.REPORT_CODE_TEXT) == [0, 1, 2, 4])
+    check("named report codes are exactly 0, 1, 2, 3, 4 in both maps",
+          sorted(protocol.REPORT_CODE_SLUG) == [0, 1, 2, 3, 4]
+          and sorted(protocol.REPORT_CODE_TEXT) == [0, 1, 2, 3, 4])
+    check("slug map and text map cover exactly the same codes (no half-named code)",
+          sorted(protocol.REPORT_CODE_SLUG) == sorted(protocol.REPORT_CODE_TEXT))
     check("code 2 slug is a charging state, so the HA switch reads ON from 0x54 alone",
           protocol.REPORT_CODE_SLUG[2] in const.CHARGING_STATES)
     check("code 4 slug is a fault state for the fault binary sensor",
           protocol.REPORT_CODE_SLUG[4] in const.FAULT_STATES)
-    check("code 3 is deliberately unnamed: firmware writes it, we never observed or explained it",
-          3 not in protocol.REPORT_CODE_SLUG and 3 not in protocol.REPORT_CODE_TEXT)
+    # Code 3 = "connected", named on 2026-11-27 evening from two independent
+    # pieces of evidence: (a) while the byte read 3 the unit's LED was FLASHING
+    # YELLOW and the owner's manual legend says flashing yellow = plugged in
+    # (cable connected, not charging), with telemetry plug_present true, 0.03 A,
+    # 7 W and the session counters frozen (session_time 2852, energy_raw 30);
+    # (b) unplugging the cable took the byte 3 -> 0 and the page went to
+    # "idle (device code 0)" with plug absent.  RemoteStart while the byte was 3
+    # was Rejected (firmware gate 0x08006156 wants 1 = preparing), which fits a
+    # connected-but-not-startable state.  The firmware's two write sites for 3
+    # (0x080074AC, 0x080077A0) are still unexplained - see the findings doc.
+    check("code 3 maps to the 'connected' slug, not unknown",
+          protocol.REPORT_CODE_SLUG.get(3) == "connected"
+          and protocol.REPORT_CODE_TEXT.get(3) == "connected (device code 3)")
+    check("code 3 'connected' is NOT a charging state, so the charging switch reads OFF",
+          protocol.REPORT_CODE_SLUG[3] not in const.CHARGING_STATES)
+    check("code 3 'connected' does NOT trigger the fault binary sensor",
+          protocol.REPORT_CODE_SLUG[3] not in const.FAULT_STATES)
+    check("code 0 keeps the 'idle' slug (now also backed by 'no cable present')",
+          protocol.REPORT_CODE_SLUG[0] == "idle")
+    check("every named slug is lowercase and underscore-safe (switch/fault matching intact)",
+          all(isinstance(s, str) and s == s.strip().lower() and " " not in s
+              for s in protocol.REPORT_CODE_SLUG.values()))
     for code, want_slug, want_detail in (
             (0, "idle", "idle (device code 0)"),          # OBSERVED, nothing plugged in
             (1, "preparing", "preparing (device code 1)"),  # proven in firmware
             (2, "charging", "charging (device code 2)"),    # OBSERVED while charging
+            (3, "connected", "connected (device code 3)"),  # OBSERVED cable in, LED flashing yellow
             (4, "fault", "fault/forced (device code 4)")):  # proven in firmware
         tbody_c = tbody[:25] + bytes([code]) + tbody[26:]
         frame = protocol.add_crc(bytes(tbody_c))
@@ -272,6 +303,67 @@ def main():
           and idle_snap.get("amps") == 0.03 and idle_snap.get("watts") == 7)
     check("session energy raw 0 stays raw (no invented kWh scale)",
           idle_snap.get("energy_session_raw") == 0 and "energy_kwh" not in idle_snap)
+
+    # the observed code-3 record, rebuilt from the values the live web app
+    # logged (charger_history.csv, 93 rows 23:00:19-23:09:12 on 2026-11-27:
+    # report_code 3, 0.03 A, 7 W, session_energy_raw 30) plus plug_present true
+    # and session_time 2852 read off GET http://127.0.0.1:876/api/state while
+    # the unit's LED was FLASHING YELLOW.  The volts are OUR synthetic value -
+    # the CSV row carried 247.x but nothing about volts is asserted here.
+    conn_body = (bytes([0x5A, 0x04, 0x20, 0x00]) + (2474).to_bytes(4, "big")
+                 + (3).to_bytes(4, "big") + (7).to_bytes(4, "big")
+                 + (30).to_bytes(4, "big") + (2852).to_bytes(4, "big")
+                 + bytes([0x01, 0x03, 0x00, 0x00]) + (0).to_bytes(2, "big"))
+    conn_snap = TelFeed(protocol.add_crc(conn_body)).poll()
+    check("observed code-3 record: plug present + 0.03 A + 7 W -> 'connected', not unknown",
+          conn_snap.get("state") == "connected"
+          and conn_snap.get("state_detail") == "connected (device code 3)"
+          and conn_snap.get("report_code") == 3
+          and conn_snap.get("plug_present") is True
+          and conn_snap.get("amps") == 0.03 and conn_snap.get("watts") == 7
+          and conn_snap.get("energy_session_raw") == 30
+          and conn_snap.get("session_time_raw") == 2852)
+    # Entity logic, evaluated exactly the way switch.py / binary_sensor.py do it
+    # (those files import Home Assistant, so the expressions are mirrored here):
+    #   switch.is_on        -> state in CHARGING_STATES
+    #   fault_sensor.is_on  -> fault_code not benign or state in FAULT_STATES
+    check("charging switch reads OFF for 'connected' (switch.is_on expression)",
+          (conn_snap.get("state") in const.CHARGING_STATES) is False)
+    check("fault binary sensor stays OFF for 'connected' (binary_sensor.is_on expression)",
+          (conn_snap.get("fault_code", "NoError") not in ("NoError", "none", None, "")
+           or conn_snap.get("state") in const.FAULT_STATES) is False)
+    check("charging switch still reads ON for code 2 (no regression from adding code 3)",
+          (TelFeed(protocol.add_crc(bytes(tbody[:25] + bytes([2]) + tbody[26:]))).poll()
+           .get("state") in const.CHARGING_STATES) is True)
+
+    # switch.py only allows a remote start from "preparing" - matching what the
+    # live unit did: RemoteStart while the report byte was 3 came back Rejected
+    # (the firmware gate `cmp r0,#1` at 0x08006156 wants 1 = preparing).
+    sw_path = os.path.join(ROOT, "custom_components", "gac_charger", "switch.py")
+    gate = re.search(r'if state not in \(([^)]*)\):',
+                     open(sw_path, encoding="utf-8").read())
+    allowed = [w.strip().strip('"').strip("'")
+               for w in (gate.group(1).split(",") if gate else []) if w.strip()]
+    check("switch.py start gate accepts 'preparing' only, so 'connected' is refused (matches live Rejected)",
+          allowed == ["preparing"] and "connected" not in allowed,
+          "gate accepts %s" % (allowed,))
+
+    # The live web page and this integration must show the same words for the
+    # same code.  charger_web3.py is read as TEXT (never imported: importing it
+    # would open a socket to the charger), and its REPORT_TEXT literal is
+    # compared with protocol.REPORT_CODE_TEXT.
+    web_src = os.path.join(os.path.dirname(ROOT), "charger_web3.py")
+    if os.path.exists(web_src):
+        web_map = None
+        for node in ast.parse(open(web_src, encoding="utf-8").read()).body:
+            if (isinstance(node, ast.Assign)
+                    and getattr(node.targets[0], "id", "") == "REPORT_TEXT"):
+                web_map = ast.literal_eval(node.value)
+        check("charger_web3.py REPORT_TEXT == protocol.REPORT_CODE_TEXT (code paths do not drift)",
+              web_map == protocol.REPORT_CODE_TEXT,
+              "web map %s" % (web_map,))
+    else:
+        print("SKIP  charger_web3.py is not beside this repo: web-page map not compared")
 
     # JSON StatusNotification keeps precedence over the numeric byte (unchanged)
     js_feed = TelFeed(protocol.add_crc(bytes(tbody[:25] + bytes([2]) + tbody[26:])))

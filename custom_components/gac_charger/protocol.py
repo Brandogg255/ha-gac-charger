@@ -57,9 +57,9 @@ below is traced to the builder function in the firmware disassembly):
       x100; wire unit unpinned), B[20..23] = 0x200040E0 session time-like
       counter (the JSON "time" key reads it), B[24] plug/CC present byte
       (0x2000403A), B[25] report status byte (0x20004050+gun) = the device's
-      own session state code: 0 idle and 2 charging OBSERVED on the live unit
-      2026-11-27, 1 preparing and 4 fault PROVEN in the firmware; every other
-      value stays unknown (citations in REPORT_CODE_TEXT),
+      own session state code: 0 idle, 2 charging and 3 connected OBSERVED on
+      the live unit 2026-11-27, 1 preparing and 4 fault PROVEN in the firmware;
+      every other value stays unknown (citations in REPORT_CODE_TEXT),
       B[28..29] u16 at 0x20000144.
 """
 from __future__ import annotations
@@ -92,17 +92,39 @@ LIMIT_WIRE_OFF = 16          # block 7 wire B[16..17], big-endian 0.1 A units
 #                 plug_present true, report_code 2).  Supported by firmware call
 #                 sites that write 2: 0x08007332, 0x080073CC, 0x080074D2,
 #                 0x0800762E (firmware_disassembly.txt:12357, 12417, 12522, 12671).
+#   3 = connected OBSERVED on the live unit 2026-11-27 23:00-23:09: 93 rows in
+#                 charger_history.csv carry report_code 3 (0.03 A, 7 W, session
+#                 counters frozen: energy_raw 30, session_time 2852) while the
+#                 live page showed plug_present true and the unit's LED was
+#                 FLASHING YELLOW.  The owner's manual legend says flashing
+#                 yellow = plugged in (cable connected, not charging).  Pulling
+#                 the cable took the byte 3 -> 0 with plug_present going false,
+#                 so 3 really is "cable connected, no session running".
+#                 Corroborating control-path evidence: RemoteStart while the byte
+#                 was 3 came back Rejected, because the firmware gate at
+#                 0x08006156 accepts only 1 (preparing) - see
+#                 confirmed_findings/remote-stop-rejected-analysis.md.  So
+#                 "connected" is neither a charging state (0.03 A, 7 W, frozen
+#                 counters) nor a startable one.  The firmware writes 3 at two
+#                 sites in the session task (movs r0,#3 before bl #0x800a7b4 at
+#                 0x080074AC and 0x080077A0, disassembly 12508/12819); which of
+#                 those paths produced this capture is still an open item.
 #   4 = fault     PROVEN: FUN_0800a7b4 stores 4 whenever the force byte
 #                 0x2000404F (P+0x1F) != 0 (firmware_decompiled.c:9802-9812).
-# Code 3 IS written by the firmware (movs r0,#3 before bl #0x800a7b4 at
-# 0x080074AC and 0x080077A0, disassembly 12508/12819) but nothing here identifies
-# what it means, so it gets NO slug - inventing one is exactly what this file
-# refuses to do.  Same for every other value: unknown (device code N).
-REPORT_CODE_SLUG = {0: "idle", 1: "preparing", 2: "charging", 4: "fault"}
+# Every other value has no evidence here, so it gets NO slug and no wording -
+# inventing one is exactly what this file refuses to do: unknown (device code N).
+# "connected" (3) is deliberately kept OUT of const.CHARGING_STATES and out of
+# const.FAULT_STATES: for a plugged-in-but-not-charging connector the charging
+# switch must read OFF and the fault binary sensor must stay OFF.
+REPORT_CODE_SLUG = {0: "idle", 1: "preparing", 2: "charging", 3: "connected",
+                    4: "fault"}
 REPORT_CODE_TEXT = {
     0: "idle (device code 0)",           # OBSERVED idle; firmware writes 0 too
     1: "preparing (device code 1)",      # FUN_0800a7b4(1, gun) at session open
     2: "charging (device code 2)",       # OBSERVED charging; firmware writes 2
+    3: "connected (device code 3)",      # OBSERVED: LED flashing yellow = plugged
+                                         # in; unplug took it 3 -> 0; RemoteStart
+                                         # while 3 was Rejected (gate wants 1)
     4: "fault/forced (device code 4)",   # FUN_0800a7b4 forces 4 when P+0x1F != 0
 }
 
@@ -361,6 +383,10 @@ class GacChargerClient:
             # Slugs come from REPORT_CODE_SLUG: code 2 -> "charging" (OBSERVED
             # charging on 2026-11-27), which is why CHARGING_STATES must contain
             # "charging" for the switch to read on from the binary path alone.
+            # Code 3 -> "connected" (OBSERVED 2026-11-27: cable plugged in, LED
+            # flashing yellow, 0.03 A / 7 W, session counters frozen) is in
+            # NEITHER tuple, so the charging switch reads OFF and the fault
+            # sensor stays OFF while the car is connected but not drawing.
             code = t.get("report_code")
             if t.get("reported_status"):
                 t["state"] = str(t["reported_status"]).strip().lower()
