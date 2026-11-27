@@ -422,10 +422,13 @@ class GacChargerClient:
             return last
 
     def start(self):
-        body = ('{"chargerid":"%s","connector":"%s","idtag":"1000","time":%d}'
-                % (self.station_id, self.connector, int(time.time())))
+        # The charger's JSON validator type-checks each member: "connector" must be
+        # an UNQUOTED number (firmware rejects a quoted token before it looks at any
+        # session state), while "chargerid" must be a quoted string.
+        body = ('{"chargerid":"%s","connector":%s,"idtag":"1000","time":%d}'
+                % (self.station_id, int(self.connector), int(time.time())))
         return self._command("RemoteStartTransaction", body)
 
     def stop(self):
-        body = '{"chargerid":"%s","connector":"%s"}' % (self.station_id, self.connector)
+        body = '{"chargerid":"%s","connector":%s}' % (self.station_id, int(self.connector))
         return self._command("RemoteStopTransaction", body)
