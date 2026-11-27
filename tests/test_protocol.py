@@ -100,6 +100,34 @@ def main():
     check("json: command reply captured",
           (client2.telem.get("last_command") or {}).get("status") == "Rejected")
 
+    # 8. poll() asks for the config blocks, otherwise the limit/revision sensors
+    #    stay unknown forever.  Stubbed transport, no socket, no waiting.
+    class FakeClient(protocol.GacChargerClient):
+        def __init__(self, accepted):
+            super().__init__("0.0.0.0")
+            self._sock = object()
+            self.bind = lambda: None
+            self._accepted = accepted
+            self.requested = []
+
+        def _ask(self, payload, wait, label=""):
+            self.requested.append(payload)
+            if payload == protocol.FR_CONFIG:
+                return [self._accepted[k] for k in range(1, 9)]
+            return []
+
+    fc = FakeClient(accepted)
+    snap1 = fc.poll()
+    snap2 = fc.poll()
+    check("poll 1 reads the config blocks", protocol.FR_CONFIG in fc.requested)
+    check("poll 1 returns the limit", snap1.get("limit_a") == 10.0)
+    check("poll 1 returns the config revision", snap1.get("cfg_rev") == 22)
+    check("poll 2 does not re-read config (cadence respected)",
+          fc.requested.count(protocol.FR_CONFIG) == 1)
+    snap3 = fc.poll()
+    check("state is decoded as text", snap3.get("state") in (
+        "idle", "preparing", "charging", "finishing", "suspended", "fault", "unavailable", "unknown"))
+
     print()
     print("RESULT:", "all checks passed" if not failures else "FAILED %s" % failures)
     return 1 if failures else 0

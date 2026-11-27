@@ -92,6 +92,8 @@ class GacChargerClient:
         self._sock = None
         self._last_bind = 0.0
         self._cfg = {}
+        self._polls = 0
+        self.cfg_every = 10          # fetch the 8 config blocks every N polls
         self._last_seen = None
         self.telem = {}
 
@@ -230,6 +232,15 @@ class GacChargerClient:
             if time.time() - self._last_bind > 220:
                 self.bind()
             self._feed(self._ask(FR_STATUS, 1.5))
+            # The current limit and config revision only come from the 0x52 config
+            # reply, so read it once up front and then periodically (never more
+            # often than needed - it is a bulk read, not a cheap one).
+            self._polls += 1
+            if self._polls == 1 or self._polls % max(1, self.cfg_every) == 0:
+                try:
+                    self._feed(self._ask(FR_CONFIG, 4.0))
+                except ChargerError:
+                    pass
             t = dict(self.telem)
             code = t.get("state_code")
             t["state"] = {0: "idle", 1: "preparing", 2: "charging", 3: "finishing",
