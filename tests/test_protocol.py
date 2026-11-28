@@ -7,11 +7,22 @@ The fixture in tests/fixtures/accepted_config_frames.txt is the real set of 8
 config-download frames the live unit accepted on 2026-11-26 (charger_cfg.py
 --set 10.0, 32.0 A -> 10.0 A, verified by reading the value back).  Rebuilding
 that exact byte sequence is the regression test for the write path.
+
+The session-command section runs the real start()/stop()/poll() code paths over a
+stubbed transport, on the facts proven on the live unit 2026-11-28: a start is
+accepted at report byte 3 ("connected"), the payload must type-check (connector an
+unquoted number, chargerid a quoted string, all four members), the contactor closes
+two to three minutes after the Accepted reply, and both outcomes are decided from
+telemetry - never from the reply text.  It also pins the host-side anti-recycling
+cooldown that refuses a start right after a stop.
 """
 import ast
+import json
+import logging
 import os
 import re
 import sys
+import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "custom_components", "gac_charger"))
@@ -38,7 +49,7 @@ def main():
     failures = []
 
     def check(name, cond, detail=""):
-        print(("PASS  " if cond else "FAIL  ") + name + ("  " + detail if detail else ""))
+        print(("PASS  " if cond else "FAIL  ") + name + ("  " + str(detail) if detail else ""))
         if not cond:
             failures.append(name)
 
@@ -148,6 +159,14 @@ def main():
           snap3.get("state") == "unknown")
     check("state_detail explains where state comes from",
           "telemetry" in (snap3.get("state_detail") or ""))
+    # Poll behaviour is unchanged by the start/stop work: status + 0x54 telemetry
+    # every cycle, the 0x52 config read only every cfg_every-th poll.
+    check("poll cadence unchanged: status asked once per cycle",
+          fc.requested.count(protocol.FR_STATUS) == 3)
+    check("poll cadence unchanged: 0x54 telemetry asked once per cycle",
+          fc.requested.count(protocol.FR_TELEM) == 3)
+    check("poll cadence unchanged: config read still only once in 3 polls",
+          fc.requested.count(protocol.FR_CONFIG) == 1)
 
     # 9. the real charging-burst fixture (four captured frames, block 02 x4).
     #    Only CERTAIN decodes are asserted here - see the findings doc for what
@@ -336,17 +355,256 @@ def main():
           (TelFeed(protocol.add_crc(bytes(tbody[:25] + bytes([2]) + tbody[26:]))).poll()
            .get("state") in const.CHARGING_STATES) is True)
 
-    # switch.py only allows a remote start from "preparing" - matching what the
-    # live unit did: RemoteStart while the report byte was 3 came back Rejected
-    # (the firmware gate `cmp r0,#1` at 0x08006156 wants 1 = preparing).
+    # 10c. remote start / stop.  Proven on the live unit 2026-11-28 (GAC/CC08 AC
+    #      wallbox, X-C13SG module, TCP 8899, module is the server and serves one
+    #      client): a RemoteStartTransaction IS accepted while the report byte is
+    #      3 ("connected", cable in, contactor open) and the charger really does
+    #      resume charging, with the payload
+    #        [2,"sN","RemoteStartTransaction",{"chargerid":"<station id string>",
+    #         "connector":1,"idtag":"1000","time":<unix epoch seconds>}]
+    #      - connector as an UNQUOTED number, chargerid as a QUOTED string, all
+    #      four members, or the reply is Rejected.  The Accepted reply and the
+    #      contactor closing are two to three minutes apart (firmware anti-
+    #      recycling window + periodic renewal), and a remote stop leaves a
+    #      session-active flag set, so back-to-back stop-then-start can be
+    #      accepted-but-blocked.  The reply text therefore proves NOTHING: both
+    #      outcomes are decided from telemetry.
+    session_clients = []      # every stubbed client, so section 11 can scan what
+                              # they were actually asked to put on the wire
+
+    class SessionClient(protocol.GacChargerClient):
+        """Stubbed transport: records every byte we would send, answers with
+        canned frames.  The SAME start()/stop()/poll() code paths that
+        coordinator.py and switch.py call are the ones under test here."""
+
+        def __init__(self, reply, telem_frames=()):
+            super().__init__("0.0.0.0", station_id="31260717116", connector="1")
+            self._sock = object()
+            self.bind = lambda: None
+            self.reply = reply
+            self.telem_frames = list(telem_frames)
+            self.sent = []
+            self.sent_bytes = []
+            self._reads = 0
+            session_clients.append(self)
+
+        def _tx(self, data):
+            raw = bytes(data) if isinstance(data, (bytes, bytearray)) else str(data).encode()
+            self.sent_bytes.append(raw)
+            self.sent.append(raw.decode("ascii", "replace"))
+
+        def _drain(self, secs):
+            out = [self.reply]
+            if self.telem_frames:
+                # last frame repeats, so "telemetry never changes" is modelled by
+                # supplying a single frame
+                out.append(self.telem_frames[min(self._reads, len(self.telem_frames) - 1)])
+                self._reads += 1
+            return out
+
+    START_OK_REPLY = (b'[2,"s1","RemoteStartTransaction",{"chargerid":"31260717116",'
+                      b'"connector":1,"idtag":"1000","status":"Accepted"}]')
+    STOP_OK_REPLY = (b'[2,"s2","RemoteStopTransaction",{"chargerid":"31260717116",'
+                     b'"connector":1,"status":"Accepted"}]')
+    charging_frame = protocol.add_crc(bytes(tbody[:25] + bytes([2]) + tbody[26:]))
+    connected_frame = protocol.add_crc(conn_body)
+    idle_frame = protocol.add_crc(idle_body)
+
+    # capture the client's log lines: the integration has to SAY out loud whether
+    # telemetry confirmed the outcome, not just set a flag
+    logs = []
+
+    class Grab(logging.Handler):
+        def emit(self, record):
+            logs.append(record.getMessage())
+
+    handler = Grab()
+    protocol._LOGGER.addHandler(handler)
+    protocol._LOGGER.setLevel(logging.DEBUG)
+
+    # --- the start payload shape (the firmware type-checks every member) --------
+    cmd = SessionClient(START_OK_REPLY)
+    cmd.start()
+    payload = cmd.sent[-1]
+    parts = json.loads(payload)
+    body = parts[3] if len(parts) > 3 else {}
+    check("start frame is [2,<id>,'RemoteStartTransaction',<body>]",
+          len(parts) == 4 and parts[0] == 2 and parts[2] == "RemoteStartTransaction",
+          payload)
+    check("start body carries exactly the four members the charger requires",
+          sorted(body) == ["chargerid", "connector", "idtag", "time"], str(sorted(body)))
+    check("start body: connector is an UNQUOTED JSON number (quoted -> Rejected)",
+          isinstance(body.get("connector"), int) and not isinstance(body.get("connector"), bool)
+          and re.search(r'"connector":\s*\d+', payload) is not None
+          and re.search(r'"connector":\s*"', payload) is None, payload)
+    check("start body: chargerid is a QUOTED string equal to the station id",
+          isinstance(body.get("chargerid"), str) and body.get("chargerid") == "31260717116"
+          and re.search(r'"chargerid":\s*"31260717116"', payload) is not None, payload)
+    check("start body: time is unix epoch seconds (int, plausible now)",
+          isinstance(body.get("time"), int) and abs(body["time"] - int(time.time())) < 120,
+          str(body.get("time")))
+    check("start body: idtag present as a string", isinstance(body.get("idtag"), str))
+    stop_cmd = SessionClient(STOP_OK_REPLY)
+    stop_cmd.stop()
+    stop_payload = stop_cmd.sent[-1]
+    check("stop body: chargerid quoted, connector unquoted number",
+          re.search(r'"chargerid":\s*"31260717116"', stop_payload) is not None
+          and re.search(r'"connector":\s*1\s*}', stop_payload) is not None
+          and re.search(r'"connector":\s*"', stop_payload) is None, stop_payload)
+
+    # --- entity gating (protocol.start_guard, called by switch.async_turn_on) ---
+    check("gate: turn_on ALLOWED at report byte 3 / state 'connected' (live unit starts from it)",
+          protocol.start_guard(conn_snap.get("state"), None, conn_snap.get("plug_present")) is None,
+          str(conn_snap.get("state")))
+    idle_refusal = protocol.start_guard(idle_snap.get("state"), None, idle_snap.get("plug_present"))
+    check("gate: turn_on REFUSED at report byte 0 / no cable present",
+          idle_refusal is not None and "cable" in idle_refusal, str(idle_refusal))
+    charging_state = TelFeed(charging_frame).poll().get("state")
+    check("gate: turn_on REFUSED while already charging (report byte 2)",
+          protocol.start_guard(charging_state, None, True) is not None,
+          str(charging_state))
+    cd_refusal = protocol.start_guard("connected", 12.0, True)
+    check("gate: turn_on REFUSED inside the cooldown after our own stop",
+          cd_refusal is not None and "anti-recycling" in cd_refusal
+          and "168" in cd_refusal, str(cd_refusal))
+    check("gate: turn_on ALLOWED again once the cooldown has elapsed",
+          protocol.start_guard("connected", protocol.START_COOLDOWN_S + 5.0, True) is None)
+    check("gate: the transitional states 'starting'/'stopping' are refused (no double start)",
+          protocol.start_guard("starting", None, True) is not None
+          and protocol.start_guard("stopping", None, True) is not None)
+    check("gate: 'unknown' and 'fault' are refused too (nothing is guessed)",
+          protocol.start_guard("unknown", None, None) is not None
+          and protocol.start_guard("fault", None, True) is not None)
+    check("gate accepts exactly the report-byte 1 and 3 slugs",
+          protocol.STARTABLE_SLUGS == (protocol.REPORT_CODE_SLUG[1], protocol.REPORT_CODE_SLUG[3]))
+    check("cooldown is a host-side knob in the 2-5 min band (firmware window is ~180 s)",
+          120.0 <= protocol.START_COOLDOWN_S <= 300.0, str(protocol.START_COOLDOWN_S))
+    check("start settle window is longer than the observed 2-3 min arm delay",
+          protocol.START_SETTLE_S >= 180.0, str(protocol.START_SETTLE_S))
+    check("what counts as charging agrees between protocol and const (no drift)",
+          tuple(const.CHARGING_STATES) == tuple(protocol.CHARGING_SLUGS))
+
+    # --- switch.py keeps its gating in one place and logs refusals -------------
     sw_path = os.path.join(ROOT, "custom_components", "gac_charger", "switch.py")
-    gate = re.search(r'if state not in \(([^)]*)\):',
-                     open(sw_path, encoding="utf-8").read())
-    allowed = [w.strip().strip('"').strip("'")
-               for w in (gate.group(1).split(",") if gate else []) if w.strip()]
-    check("switch.py start gate accepts 'preparing' only, so 'connected' is refused (matches live Rejected)",
-          allowed == ["preparing"] and "connected" not in allowed,
-          "gate accepts %s" % (allowed,))
+    sw_src = open(sw_path, encoding="utf-8").read()
+    check("switch.py delegates the start gate to protocol.start_guard",
+          "start_guard(" in sw_src)
+    check("switch.py no longer hardcodes the old 'preparing'-only gate "
+          "(that gate wrongly refused 'connected', which the live unit starts from)",
+          re.search(r"if state not in \(\s*['\"]preparing", sw_src) is None)
+    check("switch.py logs a warning when it refuses a start",
+          "_LOGGER.warning" in sw_src and "refused" in sw_src)
+    check("switch.is_on reads only telemetry-derived state (CHARGING_STATES)",
+          "in CHARGING_STATES" in sw_src)
+    check("switch.py passes the cooldown clock into the gate",
+          "seconds_since_stop" in sw_src)
+    check("switch.py exposes what it is waiting for (pending_action etc.) as attributes",
+          all(k in sw_src for k in ("pending_action", "start_result", "stop_result")))
+
+    # --- Accepted reply, telemetry never shows current => NOT charging ---------
+    never = SessionClient(START_OK_REPLY, [connected_frame])
+    never_reply = never.start()
+    check("the reply itself only reports 'Accepted' (not that charging began)",
+          (never_reply or {}).get("status") == "Accepted", str(never_reply))
+    check("after start the session is marked pending, not charging",
+          never._pending is not None and never._pending.get("kind") == "start")
+    first = never.poll()
+    check("first poll after start: session marked 'starting' (Accepted is not success)",
+          first.get("state") == "starting" and first.get("pending_action") == "start",
+          str(first.get("state")))
+    check("switch.is_on expression is OFF while 'starting' (never claims charging)",
+          (first.get("state") in const.CHARGING_STATES) is False)
+    # pretend the settle window has run out (keeps the test offline and instant)
+    never._pending["at"] -= protocol.START_SETTLE_S
+    settled = never.poll()
+    check("unproven start settles to NOT charging: state back to 'connected' (not stuck)",
+          settled.get("state") == "connected" and never._pending is None,
+          str(settled.get("state")))
+    check("switch.is_on expression stays OFF after an unproven start",
+          (settled.get("state") in const.CHARGING_STATES) is False)
+    check("unproven start is recorded honestly in start_result",
+          "NOT confirmed" in (settled.get("start_result") or ""),
+          str(settled.get("start_result")))
+    check("a log line says charging was NOT confirmed by telemetry",
+          any("NOT confirmed by telemetry" in m for m in logs), str(logs[-1:]))
+
+    # --- and the case where telemetry DOES confirm: charging, ~2-3 min later ---
+    armed = SessionClient(START_OK_REPLY, [charging_frame])
+    armed.start()
+    armed_snap = armed.poll()
+    check("confirmed start: state settles to 'charging' from telemetry alone",
+          armed_snap.get("state") == "charging" and armed._pending is None,
+          str(armed_snap.get("state")))
+    check("switch.is_on expression turns ON only once telemetry shows report 2 / 15.41 A",
+          (armed_snap.get("state") in const.CHARGING_STATES) is True
+          and armed_snap.get("amps") == 15.41)
+    check("a log line says charging was CONFIRMED by telemetry, with the latency",
+          any("CONFIRMED by telemetry" in m and re.search(r"\d+\.\d s", m) for m in logs),
+          str(logs[-1:]))
+    check("start_result records the telemetry-confirmed latency in seconds",
+          re.search(r"CONFIRMED .*?(\d+\.\d) s after RemoteStart",
+                    armed_snap.get("start_result") or "") is not None,
+          str(armed_snap.get("start_result")))
+
+    # --- stop: confirmed from telemetry, with the observed latency logged ------
+    stopped = SessionClient(STOP_OK_REPLY, [connected_frame])
+    stopped_reply = stopped.stop()
+    check("stop reply is only 'Accepted' - the stop itself is not claimed yet",
+          (stopped_reply or {}).get("status") == "Accepted")
+    check("stop leaves the session pending and starts the cooldown clock",
+          stopped._pending is not None and stopped._pending.get("kind") == "stop"
+          and stopped._last_stop is not None)
+    stop_snap = stopped.poll()
+    check("stop confirmed from telemetry: current 0.03 A and report byte no longer 2",
+          stop_snap.get("state") == "connected" and stop_snap.get("amps") == 0.03
+          and stop_snap.get("report_code") == 3 and stopped._pending is None,
+          str(stop_snap.get("state")))
+    check("the observed command-to-confirmed-stop latency is logged in seconds",
+          any("STOPPED, confirmed by telemetry" in m and re.search(r"\d+\.\d s", m)
+              for m in logs), str(logs[-1:]))
+    check("stop_result carries that latency",
+          re.search(r"CONFIRMED .*?(\d+\.\d) s after RemoteStop",
+                    stop_snap.get("stop_result") or "") is not None,
+          str(stop_snap.get("stop_result")))
+    cooldown_now = stop_snap.get("seconds_since_stop")
+    check("the snapshot carries the seconds-since-our-stop clock the gate uses",
+          isinstance(cooldown_now, float) and cooldown_now < 5.0, str(cooldown_now))
+    check("back-to-back stop-then-start is refused using that real snapshot",
+          protocol.start_guard(stop_snap.get("state"), cooldown_now,
+                               stop_snap.get("plug_present")) is not None,
+          str(cooldown_now))
+
+    # --- a stop that telemetry has not confirmed yet: 'stopping', then honest ---
+    stuck = SessionClient(STOP_OK_REPLY, [charging_frame])
+    stuck.stop()
+    half = stuck.poll()
+    check("stop not yet visible in telemetry: state 'stopping' (report byte still 2)",
+          half.get("state") == "stopping" and half.get("pending_action") == "stop",
+          str(half.get("state")))
+    stuck._pending["at"] -= protocol.STOP_SETTLE_S
+    unresolved = stuck.poll()
+    check("unconfirmed stop never settles to not-charging: state stays 'charging'",
+          unresolved.get("state") == "charging" and stuck._pending is None,
+          str(unresolved.get("state")))
+    check("unconfirmed stop is recorded honestly in stop_result",
+          "NOT confirmed" in (unresolved.get("stop_result") or ""),
+          str(unresolved.get("stop_result")))
+
+    # --- a Rejected reply is still an error, and never leaves a pending session -
+    refused = SessionClient(b'[2,"s3","RemoteStartTransaction",{"status":"Rejected"}]')
+    raised = None
+    try:
+        refused.start()
+    except protocol.ChargerError as err:
+        raised = str(err)
+    check("a Rejected reply raises ChargerError (never treated as started)",
+          raised is not None and "Rejected" in raised, str(raised))
+    check("a refused start leaves no pending session", refused._pending is None)
+
+    protocol._LOGGER.removeHandler(handler)
+    if logs:
+        print("NOTE  client logged %d line(s), e.g. %s" % (len(logs), logs[-1]))
+
 
     # The live web page and this integration must show the same words for the
     # same code.  charger_web3.py is read as TEXT (never imported: importing it
@@ -373,12 +631,32 @@ def main():
           js_snap.get("state") == "preparing"
           and js_snap.get("state_detail") == "from JSON StatusNotification")
 
-    # 11. never emit command 0x53: the device's 0x53 handler writes
+    # 11. never emit sub-command 0x53: the device's 0x53 handler writes
     #     SYSRESETREQ to AIRCR (0xE000ED0C <- 0x05FA0004) and reboots the MCU.
+    #     The privileged 0x56-0x59 range is off-limits for the same reason.
+    #     Checked three ways: every request-frame constant the module can send,
+    #     every byte sequence the stubbed session tests above were asked to write,
+    #     and the protocol source itself.
+    BANNED = (0x53, 0x56, 0x57, 0x58, 0x59)
     request_cmds = [v for k, v in vars(protocol).items()
                     if k.startswith("FR_") and isinstance(v, str)]
-    check("no outgoing frame uses command 0x53 (MCU reset)",
-          all(bytes.fromhex(v)[6] != 0x53 for v in request_cmds))
+    check("every request-frame constant is a 5A 00 00 5A 5A 5A <cmd> poll frame",
+          all(bytes.fromhex(v)[:6] == bytes.fromhex("5a00005a5a5a") for v in request_cmds))
+    check("no request-frame constant uses 0x53 or 0x56-0x59",
+          all(bytes.fromhex(v)[6] not in BANNED for v in request_cmds))
+    written = [b for c in session_clients for b in c.sent_bytes]
+    check("session tests actually put commands on the wire (scan is not vacuous)",
+          any(b[:1] == b"[" for b in written) and len(written) >= 5, str(len(written)))
+    banned_written = [b[:8] for b in written
+                      if b[:6] == bytes.fromhex("5a00005a5a5a") and len(b) > 6
+                      and b[6] in BANNED]
+    check("no poll frame written by any session test uses 0x53 or 0x56-0x59",
+          banned_written == [], str(banned_written))
+    proto_path = os.path.join(ROOT, "custom_components", "gac_charger", "protocol.py")
+    check("protocol source asks for exactly the proven commands (status/0x50, version/0x51, "
+          "config/0x52, telemetry/0x54) and never a banned one",
+          re.search(r"5a00005a5a5a(?:50|51|52|54)", open(proto_path, encoding="utf-8").read()) is not None
+          and re.search(r"5a00005a5a5a5[36789]", open(proto_path, encoding="utf-8").read()) is None)
 
     print()
     print("RESULT:", "all checks passed" if not failures else "FAILED %s" % failures)

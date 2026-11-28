@@ -47,7 +47,13 @@ OCC_STATES = {
 # 0.03 A / 7 W, session counters frozen; observed 2026-11-27, and unplug took it
 # 3 -> 0) must stay OUT of both tuples: the charging switch reads OFF for a
 # plugged-in-but-not-charging connector and the fault sensor is not triggered by
-# it.  tests/test_protocol.py asserts both.
+# it.  tests/test_protocol.py asserts both.  "connected" is nevertheless a
+# STARTABLE state: a RemoteStart from code 3 was Accepted and the unit resumed
+# charging (live test 2026-11-28) - see protocol.STARTABLE_SLUGS, which is what
+# the charging switch gates turn_on on.  The transitional slugs "starting" and
+# "stopping" are set by the client while one of our own commands waits for
+# telemetry proof; they stay OUT of CHARGING_STATES so the switch reads OFF
+# until charging is actually observed.
 CHARGING_STATES = ("charging", "finishing")
 FAULT_STATES = ("fault",)
 

@@ -95,6 +95,13 @@ class GacChargerCoordinator(DataUpdateCoordinator):
             res = await self.hass.async_add_executor_job(self.client.start)
         except (ChargerError, OSError) as err:
             raise HomeAssistantError("remote start failed: %s" % err) from err
+        # The reply only says the charger TOOK the request.  On this firmware the
+        # contactor typically closes two to three minutes later, so nothing here is
+        # reported as success: the client marks the session "starting" and each
+        # following poll decides from telemetry whether it armed, settling the
+        # entity to charging, or back to the device's own state if it never did.
+        _LOGGER.info("gac: RemoteStart reply '%s' - arming is decided from telemetry, "
+                     "not from this reply", res.get("status"))
         await self.async_request_refresh()
         return res
 
@@ -103,5 +110,12 @@ class GacChargerCoordinator(DataUpdateCoordinator):
             res = await self.hass.async_add_executor_job(self.client.stop)
         except (ChargerError, OSError) as err:
             raise HomeAssistantError("remote stop failed: %s" % err) from err
+        # Same rule in the other direction: the stop reply proves nothing, and the
+        # firmware keeps its session-active flag set after a remote stop.  poll()
+        # confirms from telemetry and logs the command-to-confirmed latency; the
+        # timestamp the client recorded also arms the host-side anti-recycling
+        # cooldown that start_guard() enforces on the next turn_on.
+        _LOGGER.info("gac: RemoteStop reply '%s' - the stop is confirmed from telemetry, "
+                     "not from this reply", res.get("status"))
         await self.async_request_refresh()
         return res
